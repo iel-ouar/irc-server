@@ -1,7 +1,7 @@
 CXX = c++
 CXXFLAGS = -Wall -Wextra -Werror -std=c++98
 RM = rm -f
-NAME = Server
+NAME = ircserv
 
 SRC = main.cpp Server.cpp
 
