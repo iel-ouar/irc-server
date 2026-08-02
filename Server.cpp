@@ -6,7 +6,7 @@
 #include <cstring>
 // #include <arpa/inet.h> // for "htons" function
 #include <cerrno> // to know what is the error happen 
-#include <poll.h>
+
 
 // Parameterized constructor
 Server::Server(const std::string &port, const std::string &password)
@@ -69,9 +69,61 @@ void Server::_listen_socket()
         throw std::runtime_error(std::strerror(errno));
 }
 
+void Server::__event_loop()
+{
+    pollfd serverPoll;
+    serverPoll.fd = _server_socket;
+    serverPoll.events = POLLIN;
+    serverPoll.revents = 0;
+    _pollfds.push_back(serverPoll);
+    _isRunning = true;
+    while (_isRunning)
+    {
+        int ready = poll(&_pollfds[0], _pollfds.size(), -1);
+        if (ready < 0)
+            throw std::runtime_error(std::strerror(errno));
+        for (size_t i = 0; i < _pollfds.size(); i++)
+        {
+            if (_pollfds[i].revents & POLLIN) // you must check that 
+            {
+                if (_pollfds[i].fd == _server_socket)
+                {
+                    // std::cout << "Connection waiting" << std::endl;
+                    _accept_client();
+                }
+                else
+                {
+                    _receive_message(_pollfds[i]);
+                }
+            }
+        }   
+    } 
+}
+
+void Server::_accept_client()
+{
+    sockaddr_in clientAddress;
+    socklen_t length = sizeof(clientAddress);
+    int clientFd = accept(_server_socket, (sockaddr *)&clientAddress, &length);
+    if (clientFd == -1)
+        throw std::runtime_error(std::strerror(errno));
+    pollfd clientPoll;
+    clientPoll.fd = clientFd;
+    clientPoll.events = POLLIN;
+    clientPoll.revents = 0;
+    _pollfds.push_back(clientPoll);
+    std::cout << "client Accept" << std::endl;
+}
+
+void Server::_receive_message(pollfd &clientPoll)
+{
+    
+}
+
 void Server::start()
 {
     _create_socket();
     _bind_socket();
     _listen_socket();
+    __event_loop();
 }

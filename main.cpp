@@ -10,6 +10,7 @@ int main(int ac, char **av)
     try
     {
         Server server(av[1], av[2]);
+        server.start();
     }
     catch(const std::exception& e)
     {
