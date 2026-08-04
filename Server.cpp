@@ -4,8 +4,9 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <cstring>
-// #include <arpa/inet.h> // for "htons" function
-#include <cerrno> // to know what is the error happen 
+#include <arpa/inet.h> // for "htons" function
+#include <cerrno> // to know what is the error happen
+#include <unistd.h>
 
 
 // Parameterized constructor
@@ -112,22 +113,56 @@ void Server::_accept_client()
     clientPoll.events = POLLIN;
     clientPoll.revents = 0;
     _pollfds.push_back(clientPoll);
+    _clients.insert(std::make_pair(clientFd, Client(clientFd)));
     std::cout << "client Accept" << std::endl;
 }
 
 void Server::_receive_message(pollfd &clientPoll)
 {
-    char buffer[1024];
+    char buffer[1025];
     ssize_t n = recv(clientPoll.fd, buffer, 1024, 0);
     if (n < 0)
         throw std::runtime_error(std::strerror(errno));
     if (n == 0)
-        throw std::runtime_error("Our client are disconnected :( ");
+    {
+        _remove_client(clientPoll.fd);
+        std::cout << "Our Client is disconnected :( " << std::endl;
+        return;
+    }
     else
     {
         buffer[n] = '\0';
+        std::map<int, Client>::iterator it = _clients.find(clientPoll.fd);
+        if (it != _clients.end())
+        {
+            it->second.appendToBuffer(buffer);
+        }
         std::cout << buffer << std::endl;
+        _send_message(clientPoll.fd, "Welcome \n");
     }
+}
+
+void Server::_remove_client(int fd)
+{
+    close(fd);
+    std::vector<pollfd>::iterator it = _pollfds.begin();
+    for (size_t i = 0; i < _pollfds.size(); i++)
+    {
+        if (fd == _pollfds[i].fd)
+        {
+            _pollfds.erase(it);
+            break;
+        }
+        it++;
+    }
+    _clients.erase(fd);
+}
+
+void Server::_send_message(int fd, const std::string &message)
+{
+    ssize_t n = send(fd, message.c_str(), message.length(), 0);
+    if (n < 0)
+        throw std::runtime_error(std::strerror(errno));
 }
 
 void Server::start()
