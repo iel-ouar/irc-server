@@ -117,7 +117,17 @@ void Server::_accept_client()
 
 void Server::_receive_message(pollfd &clientPoll)
 {
-    
+    char buffer[1024];
+    ssize_t n = recv(clientPoll.fd, buffer, 1024, 0);
+    if (n < 0)
+        throw std::runtime_error(std::strerror(errno));
+    if (n == 0)
+        throw std::runtime_error("Our client are disconnected :( ");
+    else
+    {
+        buffer[n] = '\0';
+        std::cout << buffer << std::endl;
+    }
 }
 
 void Server::start()
