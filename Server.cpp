@@ -136,9 +136,10 @@ void Server::_receive_message(pollfd &clientPoll)
         if (it != _clients.end())
         {
             it->second.appendToBuffer(buffer);
+            // std::cout << "getbuffer : " << it->second.getBuffer()<< std::endl;
+            _process_client_buffer(it->second);
         }
-        std::cout << buffer << std::endl;
-        _send_message(clientPoll.fd, "Welcome \n");
+        // _send_message(clientPoll.fd, "Welcome \n");
     }
 }
 
@@ -163,6 +164,53 @@ void Server::_send_message(int fd, const std::string &message)
     ssize_t n = send(fd, message.c_str(), message.length(), 0);
     if (n < 0)
         throw std::runtime_error(std::strerror(errno));
+}
+
+void Server::_process_client_buffer(Client &client)
+{
+    while (true)
+    {
+        std::string buffer = client.getBuffer();
+        size_t pos = buffer.find("\r\n");
+        std::cout << "pos = " << pos << std::endl;
+        if (pos == std::string::npos)
+            break;
+        std::string line = buffer.substr(0, pos);
+        std::cout << "the message from client : " << line << std::endl;
+        client.eraseFromBuffer(pos + 2);
+    }
+    
+}
+
+void Server::_process_command(Client &client, const std::string &line)
+{
+    // std::string command;
+    // std::vector<std::string> params;
+    // _parse_command(line, command, params);
+    // Process the command and parameters as needed
+}
+
+void Server::_parse_command(const std::string &line, std::string &command, std::vector<std::string> &params)
+{
+    // size_t pos = line.find(' ');
+    // if (pos != std::string::npos)
+    // {
+    //     command = line.substr(0, pos);
+    //     std::string paramString = line.substr(pos + 1);
+    //     size_t start = 0;
+    //     while (start < paramString.length())
+    //     {
+    //         size_t end = paramString.find(' ', start);
+    //         if (end == std::string::npos)
+    //             end = paramString.length();
+    //         params.push_back(paramString.substr(start, end - start));
+    //         start = end + 1;
+    //     }
+    // }
+    // else
+    // {
+    //     command = line;
+    // }
 }
 
 void Server::start()
