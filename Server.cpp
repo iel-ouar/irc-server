@@ -182,13 +182,36 @@ void Server::_receive_message(size_t &i)
     _process_client_buffer(clientFd, client->getBuffer());
 }
 
+void Server::_removeClientFromChannels(int clientFd)
+{
+    std::map<std::string, Channel>::iterator it;
+
+    while (it != _channels.end())
+    {
+        it->second.removeClient(clientFd);
+
+        if (it->second.isEmpty())
+        {
+            std::map<std::string, Channel>::iterator toErase = it;
+            ++it;
+            it = _channels.erase(it);
+        }
+        else
+        {
+            _ensureChannelHasOperator(it->second, it->first);
+            ++it;
+        }
+    }
+    
+}
+
 void Server::_remove_client(size_t &i)
 {
     int clientFd = _pollfds[i].fd;
     std::cout << "Client disconnected, fd = " << clientFd << std::endl;
 
-    // notice remove client from channels 
-
+    _removeClientFromChannels(clientFd);
+    
     close(clientFd);
     _clients.erase(clientFd);
     _pollfds.erase(_pollfds.begin() + i);
@@ -695,6 +718,661 @@ void Server::_handleJoin(int clientFd, const Command &cmd)
     _sendNamesList(clientFd, *client, channel);
 }
 
+void Server::_sendNamesList(int clientFd, const Client &client, Channel &channel)
+{
+    std::string namesList;
+    const std::map<int, Client*> &clientsInChannel = channel.getClients();
+
+    std::map<int, Client*>::const_iterator it;
+
+    for ( it = clientsInChannel.begin(); it != clientsInChannel.end(); ++it)
+    {
+        Client *channelClient = it->second;
+        if (!channelClient)
+            continue;
+        if (channel.isClientOperator(channelClient->getFd()))
+            namesList += "@";
+        namesList += channelClient->getNickname() + " ";
+    }
+
+    namesList += "\r\n";
+    _sendToClinet(clientFd, ":server 353 " + client.getNickname() + " = " + channel.getName() + " :" + namesList);
+
+    _sendServerReply(clientFd, ":server 366 ", client.getNickname() + " " + channel.getName(), " :End of /NAMES list");
+}
+
+void Server::_ensureChannelHasOperator(Channel &channel, const std::string &channelName)
+{
+    if (channel.isEmpty())
+        return;
+    
+    if(channel.hasOperators())
+        return;
+    
+    const std::map<int, Client*> &clientsInChannel = channel.getClients();
+
+    if(clientsInChannel.empty())
+        return;
+    
+    Client *newOperator = clientsInChannel.begin()->second;
+    if (newOperator)
+    {
+        channel.addOperator(newOperator);
+        std::string modeMessage = ":server MODE " + channelName + " +o " + newOperator->getNickname() + "\r\n";
+        _broadcastToChannel(channel, modeMessage, NULL);
+    }
+}
+
+void Server::_handlePart(int clientFd, const Command &cmd)
+{
+    Client *client = _getClientByFd(clientFd);
+
+    if (!client)
+        return;
+
+    if (!client->isRegistered())
+    {
+        _sendServerReply(clientFd, "451", "*", "You have not registered");
+        return;
+    }
+
+    std::string replyNick = _getReplyNickname(*client);
+
+    if (cmd.params.empty())
+    {
+        _sendServerReply(clientFd, "461", replyNick + " PART", "Not enough parameters");
+        return;
+    }
+
+    std::string channelName = cmd.params[0];
+
+    std::map<std::string, Channel>::iterator it = _channels.find(channelName);
+
+    if (it == _channels.end())
+    {
+        _sendServerReply(clientFd, "403", replyNick + " " + channelName, "No such channel");
+        return;
+    }
+
+    Channel &channel = it->second;
+
+    if (!channel.isClientInChannel(clientFd))
+    {
+        _sendServerReply(clientFd, "442", replyNick + " " + channelName, "You're not on that channel");
+        return;
+    }
+
+    std::string partMessage = ":" + replyNick + " PART " + channelName;
+
+    if (cmd.params.size() > 1 && !cmd.params[1].empty())
+        partMessage += " :" + cmd.params[1];
+
+    partMessage += "\r\n";
+    
+    _broadcastToChannel(channel, partMessage, NULL);
+
+    channel.removeClient(clientFd);
+    
+    if (channel.isEmpty())
+        _channels.erase(channelName);
+    else
+        _ensureChannelHasOperator(channel, channelName);
+}
+
+void Server::_handleKick(int clientFd, const Command &cmd)
+{
+    Client *client = _getClientByFd(clientFd);
+
+    if (!client)
+        return;
+
+    if (!client->isRegistered())
+    {
+        _sendServerReply(clientFd, "451", "*", "You have not registered");
+        return;
+    }
+
+    std::string replyNick = _getReplyNickname(*client);
+
+    if (cmd.params.size() < 2)
+    {
+        _sendServerReply(clientFd, "461", replyNick + " KICK", "Not enough parameters");
+        return;
+    }
+
+    std::string channelName = cmd.params[0];
+    std::string targetNick = cmd.params[1];
+    std::string reason;
+    if (cmd.params.size() > 2)
+        reason = cmd.params[2];
+    
+    if (!_isValidChannelName(channelName))
+    {
+        _sendServerReply(clientFd, "403", replyNick + " " + channelName, "No such channel");
+        return;
+    }
+
+    std::map<std::string, Channel>::iterator it = _channels.find(channelName);
+
+    if (it == _channels.end())
+    {
+        _sendServerReply(clientFd, "403", replyNick + " " + channelName, "No such channel");
+        return;
+    }
+
+    Channel &channel = it->second;
+
+    if (!channel.isClientInChannel(clientFd))
+    {
+        _sendServerReply(clientFd, "442", replyNick + " " + channelName, "You're not on that channel");
+        return;
+    }
+
+    if (!channel.isClientOperator(clientFd))
+    {
+        _sendServerReply(clientFd, "482", replyNick + " " + channelName, "You're not channel operator");
+        return;
+    }
+
+    Client *targetClient = _getClientByNickname(targetNick);
+
+    if (!targetClient)
+    {
+        _sendServerReply(clientFd, "441", replyNick + " " + targetNick , "No such nick/channel");
+        return;
+    }
+
+    if (!channel.isClientInChannel(targetClient->getFd()))
+    {
+        _sendServerReply(clientFd, "441", replyNick + " " + targetNick + " " + channelName , "They aren't on that channel");
+        return;
+    }
+
+    std::string kickMessage = ":" + replyNick + " KICK " + channelName + " " + targetNick;
+
+    if (!reason.empty())
+        kickMessage += " :" + reason;
+
+    kickMessage += "\r\n";
+
+    _broadcastToChannel(channel, kickMessage, NULL);
+
+    channel.removeClient(targetClient->getFd());
+
+    if (channel.isEmpty())
+        _channels.erase(channelName);
+    else
+        _ensureChannelHasOperator(channel, channelName);
+}
+
+void Server::_handleInvite(int clientFd, const Command &cmd)
+{
+    Client *client = _getClientByFd(clientFd);
+
+    if (!client)
+        return;
+
+    if (!client->isRegistered())
+    {
+        _sendServerReply(clientFd, "451", "*", "You have not registered");
+        return;
+    }
+
+    std::string replyNick = _getReplyNickname(*client);
+
+    if (cmd.params.size() < 2)
+    {
+        _sendServerReply(clientFd, "461", replyNick + " INVITE", "Not enough parameters");
+        return;
+    }
+
+    std::string targetNick = cmd.params[0];
+    std::string channelName = cmd.params[1];
+
+    if (!_isValidChannelName(channelName))
+    {
+        _sendServerReply(clientFd, "403", replyNick + " " + channelName, "No such channel");
+        return;
+    }
+    
+    Client *targetClient = _getClientByNickname(targetNick);
+    
+    if (!targetClient)
+    {
+        _sendServerReply(clientFd, "401", replyNick + " " + targetNick , "No such nick/channel");
+        return;
+    }
+
+    std::map<std::string, Channel>::iterator it = _channels.find(channelName);
+
+    if (it == _channels.end())
+    {
+        _sendServerReply(clientFd, "403", replyNick + " " + channelName, "No such channel");
+        return;
+    }
+
+    Channel &channel = it->second;
+
+    if (!channel.isClientInChannel(clientFd))
+    {
+        _sendServerReply(clientFd, "442", replyNick + " " + channelName, "You're not on that channel");
+        return;
+    }
+
+    if (!channel.isClientOperator(clientFd))
+    {
+        _sendServerReply(clientFd, "482", replyNick + " " + channelName, "You're not channel operator");
+        return;
+    }
+
+    if (channel.isClientInChannel(targetClient->getFd()))
+    {
+        _sendServerReply(clientFd, "443", replyNick + " " + targetNick + " " + channelName , "is already on channel");
+        return;
+    }
+
+    channel.addInvitedClient(targetClient);
+
+    std::string senderMsg = ":server 341 " + replyNick + " " + targetNick + " " + channelName + "\r\n";
+    std::string inviteMessage = ":" + replyNick + " INVITE " + targetNick + " :" + channelName + "\r\n";
+
+    _sendToClinet(clientFd, senderMsg);
+    _sendToClinet(targetClient->getFd(), inviteMessage);
+}
+
+void Server::_handleTopic(int clientFd, const Command &cmd)
+{
+    Client *client = _getClientByFd(clientFd);
+
+    if (!client)
+        return;
+
+    if (!client->isRegistered())
+    {
+        _sendServerReply(clientFd, "451", "*", "You have not registered");
+        return;
+    }
+
+    std::string replyNick = _getReplyNickname(*client);
+
+    if (cmd.params.empty())
+    {
+        _sendServerReply(clientFd, "461", replyNick + " TOPIC", "Not enough parameters");
+        return;
+    }
+
+    std::string channelName = cmd.params[0];
+
+    if (!_isValidChannelName(channelName))
+    {
+        _sendServerReply(clientFd, "403", replyNick + " " + channelName, "No such channel");
+        return;
+    }
+
+    std::map<std::string, Channel>::iterator it = _channels.find(channelName);
+
+    if (it == _channels.end())
+    {
+        _sendServerReply(clientFd, "403", replyNick + " " + channelName, "No such channel");
+        return;
+    }
+
+    Channel &channel = it->second;
+
+    if (!channel.isClientInChannel(clientFd))
+    {
+        _sendServerReply(clientFd, "442", replyNick + " " + channelName, "You're not on that channel");
+        return;
+    }
+
+    std::string topic = channel.getTopic();
+    std::string message;
+
+    if (cmd.params.size() == 1)
+    {
+        if (topic.empty())
+            message = ":server 331 ", replyNick + " " + channelName, " :No topic is set\r\n";
+        else
+            message = ":server 332 " + replyNick + " " + channelName + " :" + topic + "\r\n";
+        _sendToClinet(clientFd, message);
+    }
+    else
+    {
+        if (channel.isTopicRestricted() && !channel.isClientOperator(clientFd))
+        {
+            _sendServerReply(clientFd, "482", replyNick + " " + channelName, "You're not channel operator");
+            return;
+        }
+
+        std::string newTopic = cmd.params[1];
+        channel.setTopic(newTopic);
+
+        message = ":" + replyNick + " TOPIC " + channelName + " :" + newTopic + "\r\n";
+        _broadcastToChannel(channel, message, NULL);
+    }
+}
+
+void Server::_handleMode(int clientFd, const Command &cmd)
+{
+    Client *client = _getClientByFd(clientFd);
+
+    if (!client)
+        return;
+
+    if (!client->isRegistered())
+    {
+        _sendServerReply(clientFd, "451", "*", "You have not registered");
+        return;
+    }
+
+    std::string replyNick = _getReplyNickname(*client);
+
+    if (cmd.params.empty())
+    {
+        _sendServerReply(clientFd, "461", replyNick + " MODE", "Not enough parameters");
+        return;
+    }
+
+    std::string channelName = cmd.params[0];
+
+    if (!_isValidChannelName(channelName))
+    {
+        _sendServerReply(clientFd, "403", replyNick + " " + channelName, "No such channel");
+        return;
+    }
+
+    std::map<std::string, Channel>::iterator it = _channels.find(channelName);
+
+    if (it == _channels.end())
+    {
+        _sendServerReply(clientFd, "403", replyNick + " " + channelName, "No such channel");
+        return;
+    }
+
+    Channel &channel = it->second;
+
+    if (cmd.params.size() == 1)
+    {
+        std::string modes = "+";
+        std::string modeParams;
+
+        if (channel.isInvitedOnly())
+            modes += "i";
+        if (channel.isTopicRestricted())
+            modes += "t";
+        if (channel.hasKey())
+        {
+            modes += "k";
+            modeParams += " " + channel.getKey();
+        }
+        if (channel.hasUserLimit())
+        {
+            modes += "l";
+            modeParams += " " + std::to_string(channel.getUserLimit());
+        }
+
+        _sendToClinet(clientFd, ":ft_irc 324 " + replyNick + " " + channelName + " " + modes + modeParams + "\r\n");
+        return;
+    }
+
+    if (!channel.isClientInChannel(clientFd))
+    {
+        _sendServerReply(clientFd, "442", replyNick + " " + channelName, "You're not on that channel");
+        return;
+    }
+
+    if (!channel.isClientOperator(clientFd))
+    {
+        _sendServerReply(clientFd, "482", replyNick + " " + channelName, "You're not channel operator");
+        return;
+    }
+
+    std::string modeString = cmd.params[1];
+    char currentSign = '\0';
+    char lastOutputSign = '\0';
+    std::string appliedModes;
+    std::string appliedParams;
+    size_t paramIndex = 2;
+
+    for (size_t i = 0; i < modeString.length(); ++i)
+    {
+        char mode = modeString[i];
+
+        if (mode == '+' || mode == '-')
+        {
+            currentSign = mode;
+            continue;
+        }
+
+        if (currentSign == '\0')
+        {
+            _sendServerReply(clientFd, "472", replyNick + " " + std::string(1, mode), "is unknown mode char to me");
+            continue;
+        }
+
+        if (mode == 'i')
+            _applyInviteOnlyMode(channel, currentSign, appliedModes, lastOutputSign);
+        else if (mode == 't')
+            _applyTopicRestrictedMode(channel, currentSign, appliedModes, lastOutputSign);
+        else if (mode == 'o')
+        {
+            _applyOperatorMode(clientFd, cmd, channel, channelName, replyNick,
+                currentSign, paramIndex, appliedModes, lastOutputSign ,appliedParams);
+        }
+        else if (mode == 'k')
+        {
+            _applyKeyMode(clientFd, cmd, channel, replyNick,
+                currentSign, paramIndex, appliedModes, lastOutputSign ,appliedParams);
+        }
+        else if (mode == 'l')
+        {
+            _applyLimitMode(clientFd, cmd, channel, replyNick,
+                currentSign, paramIndex, appliedModes, lastOutputSign ,appliedParams);
+        }
+        else
+        {
+            _sendServerReply(clientFd, "472", replyNick + " " + std::string(1, mode),
+                        "is unknown mode char to me");
+        }
+    }
+
+    if (!appliedModes.empty())
+    {
+        std::string modeMessage = ":" + replyNick + " MODE " + channelName + " " + appliedModes + appliedParams + "\r\n";
+        _broadcastToChannel(channel, modeMessage, NULL);
+    }
+}
+
+void Server::_appendAppliedMode(std::string &appliedModes, char &lastOutputSign, char sing , char mode) const
+{
+    if (lastOutputSign != sing)
+    {
+        appliedModes += sing;
+        lastOutputSign = sing;
+    }
+    appliedModes += mode;
+}
+
+void Server::_applyInviteOnlyMode(Channel &channel, char currentSign, std::string &appliedModes,char lastOutputSign) const
+{
+    if (currentSign == '+' && !channel.isInvitedOnly())
+    {
+        channel.setInviteOnly(true);
+        _appendAppliedMode(appliedModes, lastOutputSign, '+', 'i');
+    }
+    else if (currentSign == '-' && channel.isInvitedOnly())
+    {
+        channel.setInviteOnly(false);
+        _appendAppliedMode(appliedModes, lastOutputSign, '-', 'i');
+    }
+}
+
+void Server::_applyTopicRestrictedMode(Channel &channel, char currentSign, std::string &appliedModes,char lastOutputSign) const
+{
+    if (currentSign == '+' && !channel.isTopicRestricted())
+    {
+        channel.setTopicRestricted(true);
+        _appendAppliedMode(appliedModes, lastOutputSign, '+', 't');
+    }
+    else if (currentSign == '-' && channel.isTopicRestricted())
+    {
+        channel.setTopicRestricted(false);
+        _appendAppliedMode(appliedModes, lastOutputSign, '-', 't');
+    }
+}
+
+void Server::_applyOperatorMode(int clientFd, const Command &cmd, Channel &channel, const std::string &channelName,
+    const std::string &replyNick, char currentSign, size_t &paramIndex, std::string &appliedModes, char &lastOutputSign, std::string &appliedParams)
+{
+    if (paramIndex >= cmd.params.size())
+    {
+        _sendServerReply(clientFd, "461", replyNick + " MODE", "Not enough parameters");
+        return;
+    }
+
+    std::string targetNick = cmd.params[paramIndex++];
+
+    Client *targetClient = _getClientByNickname(targetNick);
+
+    if (!targetClient && !targetClient->isRegistered())
+    {
+        _sendServerReply(clientFd, "401", replyNick + " " + targetNick, "No such nick/channel");
+        return;
+    }
+
+    if (!channel.isClientInChannel(targetClient->getFd()))
+    {
+        _sendServerReply(clientFd, "441", replyNick + " " + targetNick + " " + channelName, "They aren't on that channel");
+        return;
+    }
+
+    if (currentSign == '+' && !channel.isClientOperator(targetClient->getFd()))
+    {
+        channel.addOperator(targetClient);
+        _appendAppliedMode(appliedModes, lastOutputSign, '+', 'o');
+        appliedParams += " " + targetNick;
+    }
+    else if (currentSign == '-' && channel.isClientOperator(targetClient->getFd()))
+    {
+        channel.removeOperator(targetClient->getFd());
+        _appendAppliedMode(appliedModes, lastOutputSign, '-', 'o');
+        appliedParams += " " + targetNick;
+    }
+}
+
+void Server::_applyKeyMode(int clientFd, const Command &cmd, Channel &channel, const std::string &replyNick,
+    char currentSign, size_t &paramIndex, std::string &appliedModes, char &lastOutputSign, std::string &appliedParams)
+{
+    if (currentSign == '+')
+    {
+        if (paramIndex >= cmd.params.size())
+        {
+            _sendServerReply(clientFd, "461", replyNick + " MODE", "Not enough parameters");
+            return;
+        }
+
+        std::string newKey = cmd.params[paramIndex++];
+
+        if (newKey.empty())
+        {
+            _sendServerReply(clientFd, "461", replyNick + " MODE", "Not enough parameters");
+            return;
+        }
+
+        if (!channel.hasKey() || channel.getKey() != newKey)
+        {
+            channel.setKey(newKey);
+            _appendAppliedMode(appliedModes, lastOutputSign, '+', 'k');
+            appliedParams += " " + newKey;
+        }
+
+    }
+    else if (currentSign == '-' && channel.hasKey())
+    {
+        channel.removeKey();
+        _appendAppliedMode(appliedModes, lastOutputSign, '-', 'k');
+    }
+}
+
+void Server::_applyLimitMode(int clientFd, const Command &cmd, Channel &channel, const std::string &replyNick,
+    char currentSign, size_t &paramIndex, std::string &appliedModes, char &lastOutputSign, std::string &appliedParams)
+{
+    if (currentSign == '+')
+    {
+        if (paramIndex >= cmd.params.size())
+        {
+            _sendServerReply(clientFd, "461", replyNick + " MODE", "Not enough parameters");
+            return;
+        }
+
+        std::string limitValue = cmd.params[paramIndex++];
+
+        size_t limit = 0;
+
+        if (!_parseUserLimit(limitValue, limit))
+        {
+            _sendServerReply(clientFd, "461", replyNick + " MODE", "Invalid limit");
+            return;
+        }
+
+        if (!channel.hasUserLimit() || channel.getUserLimit() != limit)
+        {
+            channel.setUserLimit(limit);
+            _appendAppliedMode(appliedModes, lastOutputSign, '+', 'l');
+            appliedParams += " " + limitValue;
+        }
+    }
+    else if (currentSign == '-' && channel.hasUserLimit())
+    {
+        channel.removeUserLimit();
+        _appendAppliedMode(appliedModes, lastOutputSign, '-', 'l');
+    }
+}
+
+bool Server::_parseUserLimit(const std::string &value, size_t &limit) const
+{
+    if (value.empty())
+        return false;
+    
+    for (size_t i = 0; i < value.length(); ++i)
+    {
+        if (!std::isdigit(value[i]))
+            return false;
+    }
+
+    errno = 0;
+    char *endptr = NULL;
+    long parsedValue = std::strtol(value.c_str(), &endptr, 10);
+
+    if (errno == ERANGE || endptr == value.c_str() || *endptr != '\0' || parsedValue < 0)
+        return false;
+
+    limit = static_cast<size_t>(parsedValue);
+    return true;
+}
+
+void Server::_cleanup()
+{
+    bool serverFdClosed = false;
+
+    for (size_t i = 0; i < _pollfds.size(); ++i)
+    {
+        int fd = _pollfds[i].fd;
+
+        if (fd == _server_socket)
+            serverFdClosed = true;
+        
+        close(fd);
+    }
+
+    if (!serverFdClosed && _server_socket != -1)
+        close(_server_socket);
+    
+    _pollfds.clear();
+    _channels.clear();
+    _clients.clear();
+    _server_socket = -1;
+}
 
 void Server::start()
 {

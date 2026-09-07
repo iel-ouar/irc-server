@@ -65,6 +65,27 @@ class Server
         void _handlePrivmsgToChannel(const std::string &channelName, Client *clientSender, const std::string &message, int clientFd, const std::string &senderNick);
         void _handlePrivmsgToClient(const std::string &targetNick, Client *clientSender, const std::string &message, int clientFd, const std::string &senderNick);
         void _broadcastToChannel(Channel &channel, const std::string &message, Client *clientSender);
+        void _sendNamesList(int clientFd, const Client &client, Channel &channel);
+        void _ensureChannelHasOperator(Channel &channel, const std::string &channelName);
+
+        void _applyInviteOnlyMode(Channel &channel, char currentSign, std::string &appliedModes,char lastOutputSign) const;
+        void _applyTopicRestrictedMode(Channel &channel, char currentSign, std::string &appliedModes,char lastOutputSign) const;
+        void _applyOperatorMode(int clientFd, const Command &cmd, Channel &channel , const std::string &channelName,
+                                const std::string &replyNick, char currentSign, size_t &paramIndex,
+                                std::string &appliedModes,char &lastOutputSign,std::string &appliedParams);
+        
+        void _applyKeyMode(int clientFd, const Command &cmd, Channel &channel,
+                        const std::string &replyNick, char currentSign, size_t &paramIndex,
+                        std::string &appliedModes, char &lastOutputSign, std::string &appliedParams);
+
+        void _applyLimitMode(int clientFd, const Command &cmd, Channel &channel, const std::string &replyNick,
+                        char currentSign, size_t &paramIndex, std::string &appliedModes,
+                        char &lastOutputSign, std::string &appliedParams);
+        void _sendNamesList(int clientFd, const Client &client, Channel &channel);
+        void _appendAppliedMode(std::string &appliedModes, char &lastOutputSign, char sing , char mode) const;
+        bool _parseUserLimit(const std::string &value, size_t &limit) const;
+        void _removeClientFromChannels(int clientFd);
+        void _cleanup();
     public:
         Server(const std::string &port, const std::string &password); // parameterized constructor
         ~Server(); // destructor
