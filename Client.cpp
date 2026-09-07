@@ -1,7 +1,7 @@
 #include "Client.hpp"
 #include <unistd.h> // for close function
 
-Client::Client(int fd) : _socket(fd)
+Client::Client(int fd) : _fd(fd) , _passAccepted(false), _registered(false)
 {}
 
 Client::~Client()
@@ -12,11 +12,11 @@ Client::~Client()
 
 int Client::getFd() const
 {
-    return _socket;
+    return _fd;
 }
 
 // Buffer management methods
-std::string const& Client::getBuffer() const
+std::string & Client::getBuffer()
 {
     return _buffer;
 }
@@ -24,16 +24,6 @@ std::string const& Client::getBuffer() const
 void Client::appendToBuffer(const std::string &data)
 {
     _buffer += data;
-}
-
-void Client::clearBuffer()
-{
-    _buffer.clear();
-}
-
-void Client::eraseFromBuffer(size_t pos)
-{
-    _buffer.erase(0, pos);
 }
 
 // Getters and setters for nickname and username

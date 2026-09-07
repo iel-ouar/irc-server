@@ -6,7 +6,7 @@
 class Client
 {
     private:
-        int _socket;
+        int _fd;
         std::string _buffer;
 
         std::string _nickname;
@@ -14,16 +14,16 @@ class Client
 
         bool _passAccepted;
         bool _registered;
+
     public:
         Client(int fd);
         ~Client();
 
         // methods
         int getFd() const;
-        std::string const& getBuffer() const;
+    
+        std::string &getBuffer();
         void appendToBuffer(const std::string &data);
-        void clearBuffer();
-        void eraseFromBuffer(size_t pos);
 
         // getters for nickname and username
         const std::string &getNickname() const;

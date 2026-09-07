@@ -2,11 +2,11 @@
 #include <stdexcept>
 #include <cstdlib>
 #include <sys/socket.h>
-#include <netinet/in.h>
 #include <cstring>
 #include <arpa/inet.h> // for "htons" function
 #include <cerrno> // to know what is the error happen
 #include <unistd.h>
+#include <fcntl.h>
 
 
 // Parameterized constructor
@@ -43,22 +43,46 @@ bool Server::_isValid_port(const std::string &port)
     return 1;
 }
 
-void Server::_create_socket()
+void Server::_setNonBlocking(int fd)
 {
-    // Create a socket
+    // Set the socket to non-blocking mode,
+    // so that the server can handle multiple clients without blocking on any single client.
+    if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0)
+        throw std::runtime_error(std::strerror(errno));
+}
+
+void Server::_enableReuseAddress()
+{
+    int opt = 1;
+    // Set the socket to reuse address mode, 
+    // so that the server can be restarted without waiting for the socket to close.
+    if (setsockopt(_server_socket, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0)
+        throw std::runtime_error(std::strerror(errno));
+}
+
+void Server::_createServerSocket()
+{
+    // Create server socket
     _server_socket = socket(AF_INET, SOCK_STREAM, 0);
     if (_server_socket < 0)
         throw std::runtime_error("Error: Could not create socket.");
+    _setNonBlocking(_server_socket);
+    _enableReuseAddress();
 }
 
-void Server::_bind_socket()
+sockaddr_in Server::_createServerAddress()
 {
     sockaddr_in address;
     std::memset(&address, 0, sizeof(address));
-
     address.sin_family = AF_INET; // tell the kernel to interpret this address as IPv4.
     address.sin_port = htons(_port); 
     address.sin_addr.s_addr = htonl(INADDR_ANY);
+    return address;
+}
+
+void Server::_binderverSocket()
+{
+    sockaddr_in address = _createServerAddress();
 
     if (bind(_server_socket, (sockaddr *)&address, sizeof(address)) == -1)
         throw std::runtime_error(std::strerror(errno));
@@ -68,155 +92,614 @@ void Server::_listen_socket()
 {
     if (listen(_server_socket, SOMAXCONN) == -1)
         throw std::runtime_error(std::strerror(errno));
+    std::cout << "Server is listening on port " << _port << " ..."<< std::endl;
+}
+
+void Server::_addFdToPollfds(int fd)
+{
+    pollfd pFd;
+
+    pFd.fd = fd;
+    pFd.events = POLLIN; // we want to know when the socket is ready to read
+    pFd.revents = 0; // we don't care about the events that have occurred yet
+
+    _pollfds.push_back(pFd);
 }
 
 void Server::__event_loop()
 {
-    pollfd serverPoll;
-    serverPoll.fd = _server_socket;
-    serverPoll.events = POLLIN;
-    serverPoll.revents = 0;
-    _pollfds.push_back(serverPoll);
+    _addFdToPollfds(_server_socket);
     _isRunning = true;
+
     while (_isRunning)
     {
         int ready = poll(&_pollfds[0], _pollfds.size(), -1);
+
         if (ready < 0)
             throw std::runtime_error(std::strerror(errno));
+        
         for (size_t i = 0; i < _pollfds.size(); i++)
         {
             if (_pollfds[i].revents & POLLIN) // you must check that 
             {
                 if (_pollfds[i].fd == _server_socket)
-                {
-                    // std::cout << "Connection waiting" << std::endl;
-                    _accept_client();
-                }
+                    _acceptNewClient();
                 else
-                {
-                    _receive_message(_pollfds[i]);
-                }
+                    _receive_message(i);
             }
         }   
     } 
 }
 
-void Server::_accept_client()
+void Server::_acceptNewClient()
 {
-    sockaddr_in clientAddress;
-    socklen_t length = sizeof(clientAddress);
-    int clientFd = accept(_server_socket, (sockaddr *)&clientAddress, &length);
+    // sockaddr_in clientAddress;
+    // socklen_t length = sizeof(clientAddress);
+    int clientFd = accept(_server_socket, NULL, NULL);
+
     if (clientFd == -1)
         throw std::runtime_error(std::strerror(errno));
-    pollfd clientPoll;
-    clientPoll.fd = clientFd;
-    clientPoll.events = POLLIN;
-    clientPoll.revents = 0;
-    _pollfds.push_back(clientPoll);
-    _clients.insert(std::make_pair(clientFd, Client(clientFd)));
-    std::cout << "client Accept" << std::endl;
+
+    _setNonBlocking(clientFd);
+
+    _addFdToPollfds(clientFd);
+    _clients[clientFd] = Client(clientFd);
+    std::cout << "New client connected, fd: " << clientFd << std::endl;
 }
 
-void Server::_receive_message(pollfd &clientPoll)
+Client* Server::_getClientByFd(int fd)
 {
-    char buffer[1025];
-    ssize_t n = recv(clientPoll.fd, buffer, 1024, 0);
+    std::map<int, Client>::iterator it = _clients.find(fd);
+    if (it != _clients.end())
+        return &(it->second);
+    return NULL;
+}
+
+void Server::_receive_message(size_t &i)
+{
+    int clientFd = _pollfds[i].fd;
+    char buffer[1024];
+
+    ssize_t n = recv(clientFd, buffer, sizeof(buffer), 0);
+
     if (n < 0)
-        throw std::runtime_error(std::strerror(errno));
-    if (n == 0)
     {
-        _remove_client(clientPoll.fd);
-        std::cout << "Our Client is disconnected :( " << std::endl;
+        std::cerr << "Error receiving message from client fd " << clientFd << std::endl;
+        _remove_client(i);
         return;
     }
-    else
+    if (n == 0)
     {
-        buffer[n] = '\0';
-        std::map<int, Client>::iterator it = _clients.find(clientPoll.fd);
-        if (it != _clients.end())
-        {
-            it->second.appendToBuffer(buffer);
-            // std::cout << "getbuffer : " << it->second.getBuffer()<< std::endl;
-            _process_client_buffer(it->second);
-        }
-        // _send_message(clientPoll.fd, "Welcome \n");
+        _remove_client(i);
+        return;
     }
+
+    Client* client = _getClientByFd(clientFd);
+
+    std::string data(buffer, n);
+    client->appendToBuffer(data);
+
+    _process_client_buffer(clientFd, client->getBuffer());
 }
 
-void Server::_remove_client(int fd)
+void Server::_remove_client(size_t &i)
 {
-    close(fd);
-    std::vector<pollfd>::iterator it = _pollfds.begin();
-    for (size_t i = 0; i < _pollfds.size(); i++)
+    int clientFd = _pollfds[i].fd;
+    std::cout << "Client disconnected, fd = " << clientFd << std::endl;
+
+    // notice remove client from channels 
+
+    close(clientFd);
+    _clients.erase(clientFd);
+    _pollfds.erase(_pollfds.begin() + i);
+
+    if (i > 0)
+        i--;
+}
+
+
+void Server::_process_client_buffer(int clientFd, std::string &clientBuffer)
+{
+    size_t pos = 0;
+
+    while ((pos = clientBuffer.find("\n")) != std::string::npos)
     {
-        if (fd == _pollfds[i].fd)
-        {
-            _pollfds.erase(it);
-            break;
-        }
-        it++;
-    }
-    _clients.erase(fd);
-}
+        std::string line = clientBuffer.substr(0, pos);
 
-void Server::_send_message(int fd, const std::string &message)
-{
-    ssize_t n = send(fd, message.c_str(), message.length(), 0);
-    if (n < 0)
-        throw std::runtime_error(std::strerror(errno));
-}
+        clientBuffer.erase(0, pos + 1); // Remove the processed line from the buffer
 
-void Server::_process_client_buffer(Client &client)
-{
-    while (true)
-    {
-        std::string buffer = client.getBuffer();
-        size_t pos = buffer.find("\r\n");
-        std::cout << "pos = " << pos << std::endl;
-        if (pos == std::string::npos)
-            break;
-        std::string line = buffer.substr(0, pos);
-        std::cout << "the message from client : " << line << std::endl;
-        client.eraseFromBuffer(pos + 2);
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back(); // Remove the carriage return if present
+        
+        Command cmd = parseCommand(line);
+
+        _process_command(clientFd, cmd);
     }
     
 }
 
-void Server::_process_command(Client &client, const std::string &line)
+void Server::_sendServerReply(int clientFd, const std::string &replyCode, const std::string &replyMessage, const std::string &replyText)
 {
-    // std::string command;
-    // std::vector<std::string> params;
-    // _parse_command(line, command, params);
-    // Process the command and parameters as needed
+    std::string response = ":server " + replyCode + " " + replyMessage + " :" + replyText + "\r\n";
+    _sendToClinet(clientFd, response);
 }
 
-void Server::_parse_command(const std::string &line, std::string &command, std::vector<std::string> &params)
+void Server::_sendToClinet(int clientFd, const std::string &message)
 {
-    // size_t pos = line.find(' ');
-    // if (pos != std::string::npos)
-    // {
-    //     command = line.substr(0, pos);
-    //     std::string paramString = line.substr(pos + 1);
-    //     size_t start = 0;
-    //     while (start < paramString.length())
-    //     {
-    //         size_t end = paramString.find(' ', start);
-    //         if (end == std::string::npos)
-    //             end = paramString.length();
-    //         params.push_back(paramString.substr(start, end - start));
-    //         start = end + 1;
-    //     }
-    // }
-    // else
-    // {
-    //     command = line;
-    // }
+    if (send(clientFd, message.c_str(), message.length(), 0) < 0)
+        throw std::runtime_error(std::strerror(errno));
 }
+
+std::string Server::_getReplyNickname(Client &client)
+{
+    if (client.getNickname().empty())
+        return "*";
+
+    return client.getNickname();
+}
+
+void Server::_process_command(int clientFd, const Command &cmd)
+{
+    if (cmd.cmd.empty())
+        return;
+    
+    if (cmd.cmd == "PING")
+        _handlePing(clientFd, cmd);
+    else if (cmd.cmd == "PASS")
+        _handlePass(clientFd, cmd);
+    else if (cmd.cmd == "NICK")
+        _handleNick(clientFd, cmd);
+    else if (cmd.cmd == "USER")
+        _handleUser(clientFd, cmd);
+    else if (cmd.cmd == "JOIN")
+        _handleJoin(clientFd, cmd);
+    else if (cmd.cmd == "PART")
+        _handlePart(clientFd, cmd);
+    else if (cmd.cmd == "PRIVMSG")
+        _handlePrivmsg(clientFd, cmd);
+    else if (cmd.cmd == "QUIT")
+        _handleQuit(clientFd, cmd);
+    else if (cmd.cmd == "KICK")
+        _handleKick(clientFd, cmd);
+    else if (cmd.cmd == "INVITE")
+        _handleInvite(clientFd, cmd);
+    else if (cmd.cmd == "TOPIC")
+        _handleTopic(clientFd, cmd);
+    else if (cmd.cmd == "MODE")
+        _handleMode(clientFd, cmd);
+    else
+    {
+        Client *client = _getClientByFd(clientFd);
+        std::string replyNick = "*";
+
+        if (!client)
+            replyNick = _getReplyNickname(*client);
+        
+        _sendServerReply(clientFd, "421", replyNick + " " + cmd.cmd, "Unknown command");
+    }
+}
+
+void Server::_handlePing(int clientFd, const Command &cmd)
+{
+    if (cmd.params.empty())
+    {
+        _sendToClinet(clientFd, "PONG :\r\n");
+        return;
+    }
+
+    // that is a simple implementation of the PING command, 
+    // which is used to check if the client is still connected to the server.
+    // The server responds with a PONG message, which includes the same parameter that was sent in the PING command.
+    // This allows the client to verify that it is still connected to the server and that the server is responsive.
+    std::string response = "PONG :" + cmd.params[0] + "\r\n";
+    _sendToClinet(clientFd, response);
+}
+
+void Server::_tryToRegisterClient(int clientFd)
+{
+    Client *client = _getClientByFd(clientFd);
+
+    if (!client)
+        return;
+
+    if (!client->isRegistered() && client->isPassAccepted() && !client->getNickname().empty() && !client->getUsername().empty())
+    {
+        client->setRegistered(true);
+        std::string nick = client->getNickname();
+
+        // send welcome messages to the client
+        _sendServerReply(clientFd, "001", nick, "Welcome to ft_irc, " + nick);
+
+        // send server information to the client
+        _sendServerReply(clientFd, "002", nick, "Your host is ft_irc, running version 1.0");
+
+        // send server creation date to the client
+        _sendServerReply(clientFd, "003", nick, "This server was created today");
+
+        // send server capabilities to the client
+        _sendToClinet(clientFd, ":server 004 " + nick + "ft_irc 1.0 - itkol\r\n");
+    }
+}
+
+void Server::_handlePass(int clientFd, const Command &cmd)
+{
+    Client *client = _getClientByFd(clientFd);
+
+    if (!client)
+        return;
+
+    if (cmd.params.empty())
+    {
+        _sendServerReply(clientFd, "461", client->getNickname() + " PASS", "Not enough parameters");
+        return;
+    }
+
+    if (client->isRegistered())
+    {
+        _sendServerReply(clientFd, "462", _getReplyNickname(*client), "You may not reregister");
+        return;
+    }
+    
+    if (cmd.params[0] != _password)
+    {
+        _sendServerReply(clientFd, "464", "*", "Password incorrect");
+        return;
+    }
+
+    client->setPassAccepted(true);
+
+    std::cout << "PASS accepted for client fd: " << clientFd << std::endl;
+
+    _tryToRegisterClient(clientFd);
+}
+
+bool Server::_isChannelTarget(const std::string &channelName) const
+{
+    if (channelName.empty())
+        return false;
+
+    char firstChar = channelName[0];
+    return (firstChar == '#' || firstChar == '&' || firstChar == '+' || firstChar == '!');
+}
+
+bool Server::_isValidChannelName(const std::string &channelName) const
+{
+    if (channelName.length() < 2)
+        return false;
+
+    char firstChar = channelName[0];
+
+    if (firstChar != '#' && firstChar != '&' && firstChar != '+' && firstChar != '!')
+        return false;
+
+    // Check for invalid characters in the channel name
+    for (size_t i = 1; i < channelName.length(); ++i)
+    {
+        char c = channelName[i];
+        if (c == ' ' || c == ',' || c == ':' || c == 7) // 7 is the ASCII code for the bell character
+            return false;
+    }
+
+    return true;
+}
+
+void Server::_handlePrivmsg(int clientFd, const Command &cmd)
+{
+    Client *clientSender = _getClientByFd(clientFd);
+
+    if (!clientSender)
+        return;
+
+    if (!clientSender->isRegistered())
+    {
+        _sendServerReply(clientFd, "451", "*", "You have not registered");
+        return;
+    }
+
+    std::string senderNick = clientSender->getNickname();
+
+    if (cmd.params.empty())
+    {
+        // If no parameters are provided, send an error reply to the client
+        _sendServerReply(clientFd, "411", senderNick, " No recipient given (PRIVMSG)");
+        return;
+    }
+
+    if (cmd.params.size() < 2 || cmd.params[1].empty())
+    {
+        // If the message text is empty, send an error reply to the client
+        _sendServerReply(clientFd, "412", senderNick, "No text to send");
+        return;
+    }
+
+    std::string target = cmd.params[0];
+
+    bool isTargetChannel = _isChannelTarget(target);
+
+    if (isTargetChannel && !_isValidChannelName(target))
+    {
+        _sendServerReply(clientFd, "403", senderNick + " " + target, "No such channel");
+        return;
+    }
+
+    std::string message = cmd.params[1];
+
+    if (isTargetChannel)
+        _handlePrivmsgToChannel(target, clientSender, message, clientFd, senderNick);
+    else
+        _handlePrivmsgToClient(target, clientSender, message, clientFd, senderNick);
+}
+
+void Server::_handlePrivmsgToChannel(const std::string &channelName, Client *clientSender, const std::string &message, int clientFd, const std::string &senderNick)
+{
+    std::map<std::string, Channel>::iterator it = _channels.find(channelName);
+
+    if (it == _channels.end())
+    {
+        _sendServerReply(clientFd, "401", senderNick + " " + channelName, "No such nick/channel");
+        return;
+    }
+
+    Channel &channel = it->second;
+
+    if (!channel.isClientInChannel(clientFd))
+    {
+        _sendServerReply(clientFd, "442", senderNick + " " + channelName, "You're not on that channel");
+        return;
+    }
+
+    std::string channelMessage = ":" + senderNick + " PRIVMSG " + channelName + " :" + message + "\r\n";
+    // Broadcast the message to all clients in the channel
+    _broadcastToChannel(channel, channelMessage, clientSender);
+}
+
+void Server::_broadcastToChannel(Channel &channel, const std::string &message, Client *clientSender)
+{
+    const std::map<int, Client*> &clientsInChannel = channel.getClients();
+
+    std::map<int, Client*>::const_iterator it;
+    for (it = clientsInChannel.begin(); it != clientsInChannel.end(); ++it)
+    {
+        int clientFd = it->first;
+        Client *client = it->second;
+
+        if (!client && client != clientSender) // Don't send the message back to the sender
+            _sendToClinet(clientFd, message);
+    }
+}
+
+Client *Server::_getClientByNickname(const std::string &nickname)
+{
+    std::map<int, Client>::iterator it;
+
+
+    for (it = _clients.begin(); it != _clients.end(); ++it)
+    {
+        if (toUpper(it->second.getNickname()) == toUpper(nickname))
+            return &(it->second);
+    }
+    return NULL;
+}
+
+
+void Server::_sendPrivateMessage(const Client &sender, const Client &receiver, const std::string &message)
+{
+    std::string senderNick = sender.getNickname();
+    std::string receiverNick = receiver.getNickname();
+
+    std::string privateMessage = ":" + senderNick + " PRIVMSG " + receiverNick + " :" + message + "\r\n";
+
+    _sendToClinet(receiver.getFd(), privateMessage);
+}
+
+void Server::_handlePrivmsgToClient(const std::string &targetNick, Client *clientSender, const std::string &message, int clientFd, const std::string &senderNick)
+{
+    Client *targetClient = _getClientByNickname(targetNick);
+
+    if (!targetClient || !targetClient->isRegistered())
+    {
+        _sendServerReply(clientFd, "401", senderNick + " " + targetNick, "No such nick/channel");
+        return;
+    }
+
+    _sendPrivateMessage(*clientSender, *targetClient, message);
+}
+
+void Server::_handleNick(int clientFd, const Command &cmd)
+{
+    Client *client = _getClientByFd(clientFd);
+
+    if (!client)
+        return;
+
+    std::string replyNick = _getReplyNickname(*client);
+
+    if (cmd.params.empty())
+    {
+        _sendServerReply(clientFd, "431", replyNick, "No nickname given");
+        return;
+    }
+
+    std::string newNickname = cmd.params[0];
+
+    if (!_isValidNickname(newNickname))
+    {
+        _sendServerReply(clientFd, "432", replyNick + " " + newNickname, "Erroneous nickname");
+        return;
+    }
+
+    if (_isNicknameInUse(newNickname, clientFd))
+    {
+        _sendServerReply(clientFd, "433", replyNick + " " + newNickname, "Nickname is already in use");
+        return;
+    }
+
+    client->setNickname(newNickname);
+    std::cout << "Nick set for fd: " << clientFd << ": " << newNickname << std::endl;
+
+    _tryToRegisterClient(clientFd);
+}
+
+bool Server::_isValidNickname(const std::string &nickname) const
+{
+    if (nickname.empty() || nickname.length() > 9)
+        return false;
+
+    char firstChar = nickname[0];
+
+    if (std::isdigit(firstChar))
+        return false;
+
+    for (size_t i = 0; i < nickname.length(); ++i)
+    {
+        char c = nickname[i];
+
+        // if (!std::isalnum(c) && c != '-' && c != '_')
+        //     return false;
+        // Check for invalid characters in the nickname
+        if (c == ' ' || c == ',' || c == '*' || c == '?' ||
+            c == '!' || c == '@' || c == '.' || c == ':')
+            return (false);
+    }
+
+    return true;
+}
+
+bool Server::_isNicknameInUse(const std::string &nickname, int clientFd) const
+{
+    std::map<int, Client>::const_iterator it;
+
+    for (it = _clients.begin(); it != _clients.end(); ++it)
+    {
+        if (it->first != clientFd && toUpper(it->second.getNickname()) == toUpper(nickname))
+            return true;
+    }
+    return false;
+}
+
+
+void Server::_handleUser(int clientFd, const Command &cmd)
+{
+    Client *client = _getClientByFd(clientFd);
+
+    if (!client)
+        return;
+
+    if (client->isRegistered())
+    {
+        _sendServerReply(clientFd, "462", _getReplyNickname(*client), "You may not reregister");
+        return;
+    }
+
+    if (cmd.params.size() < 4)
+    {
+        _sendServerReply(clientFd, "461", _getReplyNickname(*client) + " USER", "Not enough parameters");
+        return;
+    }
+
+    std::string username = cmd.params[0];
+    client->setUsername(username);
+    std::cout << "USER set for fd " << clientFd << ": " << username << std::endl;
+
+    _tryToRegisterClient(clientFd);
+}
+
+void Server::_handleJoin(int clientFd, const Command &cmd)
+{
+    Client *client = _getClientByFd(clientFd);
+
+    if (!client)
+        return;
+
+    if (!client->isRegistered())
+    {
+        _sendServerReply(clientFd, "451", "*", "You have not registered");
+        return;
+    }
+
+    std::string replyNick = _getReplyNickname(*client);
+
+    if (cmd.params.empty())
+    {
+        _sendServerReply(clientFd, "461", replyNick + " JOIN", "Not enough parameters");
+        return;
+    }
+
+    std::string channelName = cmd.params[0];
+
+    if (!_isValidChannelName(channelName))
+    {
+        _sendServerReply(clientFd, "403", replyNick + " " + channelName, "No such channel");
+        return;
+    }
+
+    bool channelExists = (_channels.find(channelName) != _channels.end());
+    if (!channelExists)
+    {
+        // Create a new channel if it doesn't exist
+        _channels[channelName] = Channel(channelName);
+    }
+
+    Channel &channel = _channels[channelName];
+    if (channel.isClientInChannel(clientFd))
+    {
+        // _sendServerReply(clientFd, "443", replyNick + " " + channelName, "is already on channel");
+        return;
+    }
+
+    if (channel.isInvitedOnly() && !channel.isClientInvited(clientFd))
+    {
+        _sendServerReply(clientFd, "473", replyNick + " " + channelName, "Cannot join channel (+i)");
+        return;
+    }
+
+    if (channel.hasKey())
+    {
+        if (cmd.params.size() < 2 || cmd.params[1] != channel.getKey())
+        {
+            _sendServerReply(clientFd, "475", replyNick + " " + channelName, "Cannot join channel (+k)");
+            return;
+        }
+    }
+
+    if (channel.hasUserLimit() && channel.getClients().size() >= channel.getUserLimit())
+    {
+        _sendServerReply(clientFd, "471", replyNick + " " + channelName, "Cannot join channel (+l)");
+        return;
+    }
+
+    channel.addClient(client);
+
+    if (!channelExists)
+    {
+        // If the channel was just created, set the client as the operator
+        channel.addOperator(client);
+    }
+
+    std::string joinMessage = ":" + client->getNickname() + " JOIN " + channelName + "\r\n";
+
+    channel.removeInvitedClient(clientFd);
+    _broadcastToChannel(channel, joinMessage, NULL);
+    
+    if (channel.getTopic().empty())
+    {
+        _sendToClinet(clientFd, "server 332 " + client->getNickname() 
+                    + " " + channelName + " :No topic is set\r\n");
+    }
+    else
+    {
+        _sendToClinet(clientFd, "server 332 " + client->getNickname() 
+                    + " " + channelName + " :" + channel.getTopic() + "\r\n");
+    }
+
+    _sendNamesList(clientFd, *client, channel);
+}
+
 
 void Server::start()
 {
-    _create_socket();
-    _bind_socket();
+    _createServerSocket();
+    _binderverSocket();
     _listen_socket();
     __event_loop();
 }
