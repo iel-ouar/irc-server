@@ -179,8 +179,3 @@ bool Channel::isEmpty() const
     return _clients.empty();
 }
 
-// Get the map of clients in the channel
-const std::map<int, Client*> &Channel::getClients() const
-{
-    return _clients;
-}

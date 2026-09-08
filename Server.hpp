@@ -81,7 +81,7 @@ class Server
         void _applyLimitMode(int clientFd, const Command &cmd, Channel &channel, const std::string &replyNick,
                         char currentSign, size_t &paramIndex, std::string &appliedModes,
                         char &lastOutputSign, std::string &appliedParams);
-        void _sendNamesList(int clientFd, const Client &client, Channel &channel);
+
         void _appendAppliedMode(std::string &appliedModes, char &lastOutputSign, char sing , char mode) const;
         bool _parseUserLimit(const std::string &value, size_t &limit) const;
         void _removeClientFromChannels(int clientFd);

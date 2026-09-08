@@ -184,7 +184,7 @@ void Server::_receive_message(size_t &i)
 
 void Server::_removeClientFromChannels(int clientFd)
 {
-    std::map<std::string, Channel>::iterator it;
+    std::map<std::string, Channel>::iterator it = _channels.begin();
 
     while (it != _channels.end())
     {
@@ -295,7 +295,7 @@ void Server::_process_command(int clientFd, const Command &cmd)
         Client *client = _getClientByFd(clientFd);
         std::string replyNick = "*";
 
-        if (!client)
+        if (client)
             replyNick = _getReplyNickname(*client);
         
         _sendServerReply(clientFd, "421", replyNick + " " + cmd.cmd, "Unknown command");
@@ -486,7 +486,7 @@ void Server::_broadcastToChannel(Channel &channel, const std::string &message, C
         int clientFd = it->first;
         Client *client = it->second;
 
-        if (!client && client != clientSender) // Don't send the message back to the sender
+        if (client && client != clientSender) // Don't send the message back to the sender
             _sendToClinet(clientFd, message);
     }
 }
@@ -706,12 +706,12 @@ void Server::_handleJoin(int clientFd, const Command &cmd)
     
     if (channel.getTopic().empty())
     {
-        _sendToClinet(clientFd, "server 332 " + client->getNickname() 
+        _sendToClinet(clientFd, ":server 332 " + client->getNickname() 
                     + " " + channelName + " :No topic is set\r\n");
     }
     else
     {
-        _sendToClinet(clientFd, "server 332 " + client->getNickname() 
+        _sendToClinet(clientFd, ":server 332 " + client->getNickname() 
                     + " " + channelName + " :" + channel.getTopic() + "\r\n");
     }
 
@@ -1031,7 +1031,7 @@ void Server::_handleTopic(int clientFd, const Command &cmd)
     if (cmd.params.size() == 1)
     {
         if (topic.empty())
-            message = ":server 331 ", replyNick + " " + channelName, " :No topic is set\r\n";
+            message = ":server 331 " + replyNick + " " + channelName + " :No topic is set\r\n";
         else
             message = ":server 332 " + replyNick + " " + channelName + " :" + topic + "\r\n";
         _sendToClinet(clientFd, message);
@@ -1234,7 +1234,7 @@ void Server::_applyOperatorMode(int clientFd, const Command &cmd, Channel &chann
 
     Client *targetClient = _getClientByNickname(targetNick);
 
-    if (!targetClient && !targetClient->isRegistered())
+    if (!targetClient || !targetClient->isRegistered())
     {
         _sendServerReply(clientFd, "401", replyNick + " " + targetNick, "No such nick/channel");
         return;
