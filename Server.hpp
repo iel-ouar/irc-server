@@ -43,7 +43,6 @@ class Server
         void _handleJoin(int clientFd, const Command &cmd);
         void _handlePart(int clientFd, const Command &cmd);
         void _handlePrivmsg(int clientFd, const Command &cmd);
-        void _handleQuit(int clientFd, const Command &cmd);
         void _handleKick(int clientFd, const Command &cmd);
         void _handleInvite(int clientFd, const Command &cmd);
         void _handleTopic(int clientFd, const Command &cmd);
@@ -90,7 +89,5 @@ class Server
         Server(const std::string &port, const std::string &password); // parameterized constructor
         ~Server(); // destructor
 
-    // methods to start and stop the server
     void start();
-    // void stop();
 };

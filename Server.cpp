@@ -24,7 +24,9 @@ Server::Server(const std::string &port, const std::string &password)
 
 // Destructor
 Server::~Server()
-{}
+{
+    _cleanup();
+}
 
 // methods ////////////////////////////////////////////////////////////////////////////////////////////////
 bool Server::_isValid_port(const std::string &port)
@@ -280,8 +282,6 @@ void Server::_process_command(int clientFd, const Command &cmd)
         _handlePart(clientFd, cmd);
     else if (cmd.cmd == "PRIVMSG")
         _handlePrivmsg(clientFd, cmd);
-    else if (cmd.cmd == "QUIT")
-        _handleQuit(clientFd, cmd);
     else if (cmd.cmd == "KICK")
         _handleKick(clientFd, cmd);
     else if (cmd.cmd == "INVITE")
@@ -557,7 +557,17 @@ void Server::_handleNick(int clientFd, const Command &cmd)
         return;
     }
 
+    std::string oldNickname = client->getNickname();
+    bool wasRegistered = client->isRegistered();
+
+    if (wasRegistered && oldNickname != newNickname)
+    {
+        std::string nickChangeMessage = ":" + oldNickname + " NICK :" + newNickname + "\r\n";
+        _sendToClinet(clientFd, nickChangeMessage);
+    }
+
     client->setNickname(newNickname);
+
     std::cout << "Nick set for fd: " << clientFd << ": " << newNickname << std::endl;
 
     _tryToRegisterClient(clientFd);
@@ -1111,7 +1121,7 @@ void Server::_handleMode(int clientFd, const Command &cmd)
             modeParams += " " + std::to_string(channel.getUserLimit());
         }
 
-        _sendToClinet(clientFd, ":ft_irc 324 " + replyNick + " " + channelName + " " + modes + modeParams + "\r\n");
+        _sendToClinet(clientFd, ":server 324 " + replyNick + " " + channelName + " " + modes + modeParams + "\r\n");
         return;
     }
 
